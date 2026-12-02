@@ -30,14 +30,14 @@
       ]
     },
     "data.mic_device_panel": {
-      "common": false
+      "common": true
     },
     "data.mic_record_panel": {
       "common": true
     },
     "inference.device": {
-      "common": false,
-      "value": "9: Headset (2- EarPods)"
+      "common": true,
+      "value": "8: Speakers (Realtek(R) Audio)"
     },
     "inference.file": {
       "common": true,
