@@ -39,14 +39,51 @@ HELP = {
         "Newly added audio files are never trained on until you tick them. During training, short windows are drawn at random "
         "from the ticked entries, longer entries more often than shorter ones. Splitting a file only changes the "
         "training list: live inference always plays the whole source file. 'Remove audio files...' deletes entries "
-        "from this list (not from disk); a source file is unloaded when none of its segments remain. Supported "
+        "from this list (not from disk); a source file is unloaded when none of its segments remain. Audio files or "
+        "whole folders can also be dragged from the Finder / Explorer onto the list. Supported "
         "formats include WAV, AIFF (.aif, .aiff, .aifc), FLAC, OGG and MP3."),
+    "data.view": ("Selected entry: waveform and spectrogram",
+        "Waveform (top) and spectrogram (bottom, logarithmic frequency axis) of the selected entry. Drag to select a "
+        "range; the selection sets start and end below.",
+        "Click selects the whole entry, double-click zooms out. Ctrl (Cmd on macOS) + mouse wheel zooms around the "
+        "mouse position, Shift + wheel or horizontal scrolling moves along the zoomed signal. The red line shows the "
+        "position while listening. 'Listen', 'Split' and 'Save selection as audio file' all use this selection; "
+        "'Save selection as audio file' writes it as a new WAV file into the Data/audio folder and adds it to the "
+        "list. Audio files or folders can also be dropped onto the view or the list."),
+    "data.zero_crossings": ("Snap selections to zero crossings",
+        "Moves the start and end of every selection to the nearest zero crossing (within 5 ms).",
+        "Cutting where the waveform crosses zero avoids clicks at the start and end of saved files, split segments "
+        "and buffer excerpts. It applies to selections made in the views and to values typed into start and end. "
+        "The very beginning and end of an entry are never moved."),
+    "data.buffer_seconds": ("Live input buffer length (s)",
+        "How many of the most recent seconds of the audio input device the live input buffer keeps (1 to 600 s).",
+        "When the buffer is full, the oldest audio is overwritten. Shortening the buffer keeps the most recent audio. "
+        "Long buffers redraw less often to keep the interface responsive."),
+    "data.buffer_panel": ("Buffer view and selection",
+        "Continuously records the audio input device into the live input buffer and shows its waveform; select a "
+        "passage and add it to the training set.",
+        "'Start buffering' uses the device chosen in 'Audio input device'. The view scrolls while buffering; "
+        "'Hold view' (or simply starting to drag in the view) freezes it so that a passage can be selected while "
+        "buffering continues in the background. 'Listen to selection' plays the selection (or the whole buffer) on "
+        "the 'Listen' output device. 'Add selection to training set' saves the selection as a WAV file in the "
+        "Data/audio folder, adds it to the audio file list and ticks it for training. Selections snap to zero "
+        "crossings when that option is on."),
     "data.preview_device": ("Listen: audio output device",
         "The audio output device for the 'Listen' button of the audio file list. 'Same as live inference' uses the "
         "live inference output device.",
         "Choose a separate device, for example headphones or a second output of your audio interface, to listen to "
         "audio files and segments in private while the audience hears only live inference. Changing the device "
         "while listening restarts the current entry on the new device."),
+    "data.preview_loop": ("Listen: loop",
+        "Repeats the selection while listening, for audio files and for the live input buffer.",
+        "Can be switched on and off while listening: the current playback continues and, with loop off, stops at "
+        "the end of the selection. Combined with zero-crossing snapping, the loop seam stays click-free."),
+    "data.preview_autoplay": ("Listen: autoplay on selection",
+        "Starts listening automatically from the beginning of the selection whenever a selection is finished.",
+        "A selection counts as finished when the mouse button is released after dragging or clicking in a view, or "
+        "when another entry is chosen in the audio file list. This also works in the live input buffer view. "
+        "Values typed into start and end do not start playback. Loading a configuration or replaying a session "
+        "never triggers autoplay."),
     "data.chunk_on_load": ("Duration of segments created from new audio files",
         "Length in seconds of the pieces that new audio files, and the Split button, are cut into for training. "
         "0 keeps new files whole, and Split then creates one single segment from start to end.",

@@ -2043,6 +2043,122 @@ class MicRecorder:
         return self.frames / max(1, self.samplerate)
 
 
+class LiveInputBuffer:
+    """Ring buffer that continuously keeps the most recent seconds of one input channel (device's native rate)."""
+    MAX_SECONDS = 600
+
+    def __init__(self, seconds=30.0):
+        self.stream = None
+        self.lock = threading.Lock()
+        self.seconds = float(seconds)
+        self.samplerate, self.channels = 0, 1
+        self.ring = np.zeros(0, dtype=np.float32)
+        self.write = self.filled = 0
+        self.peak, self.overflows = 0.0, 0
+
+    @property
+    def active(self):
+        return self.stream is not None
+
+    def start(self, device_id, seconds=None):
+        if self.stream is not None:
+            return
+        if seconds is not None:
+            self.seconds = float(seconds)
+        info = sd.query_devices(device_id)
+        samplerate = int(round(info["default_samplerate"]))
+        with self.lock:
+            self.samplerate = samplerate
+            self.ring = np.zeros(max(1, int(self._clamped_seconds() * samplerate)), dtype=np.float32)
+            self.write = self.filled = 0
+            self.peak, self.overflows = 0.0, 0
+        last_error = None
+        for channels in dict.fromkeys((1, max(1, min(2, int(info["max_input_channels"]))))):
+            stream = None
+            try:
+                self.channels = channels
+                stream = sd.InputStream(device=device_id, channels=channels, samplerate=samplerate,
+                                        dtype="float32", callback=self._callback)
+                stream.start()
+                self.stream = stream
+                return
+            except Exception as exc:
+                last_error = exc
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        raise RuntimeError(f"Could not open the input device: {last_error}")
+
+    def _clamped_seconds(self):
+        return min(max(self.seconds, 0.5), self.MAX_SECONDS)
+
+    def _callback(self, indata, frames, time_info, status):
+        if status.input_overflow:
+            self.overflows += 1
+        mono = indata[:, 0] if indata.shape[1] == 1 else indata.mean(axis=1)
+        with self.lock:
+            cap, k = self.ring.shape[0], mono.shape[0]
+            if k == 0 or cap == 0:
+                return
+            if k >= cap:
+                self.ring[:] = mono[-cap:]
+                self.write, self.filled = 0, cap
+            else:
+                end = self.write + k
+                if end <= cap:
+                    self.ring[self.write:end] = mono
+                else:
+                    first = cap - self.write
+                    self.ring[self.write:] = mono[:first]
+                    self.ring[:k - first] = mono[first:]
+                self.write, self.filled = end % cap, min(cap, self.filled + k)
+            self.peak = max(self.peak, float(np.abs(mono).max()))
+
+    def _ordered(self):
+        """Buffer contents from oldest to newest (a copy)."""
+        cap = self.ring.shape[0]
+        if self.filled < cap:
+            return self.ring[self.write - self.filled:self.write].copy() if self.write >= self.filled else \
+                np.concatenate((self.ring[cap - (self.filled - self.write):], self.ring[:self.write]))
+        return np.concatenate((self.ring[self.write:], self.ring[:self.write]))
+
+    def snapshot(self):
+        """(audio oldest -> newest, samplerate)"""
+        with self.lock:
+            return self._ordered(), self.samplerate
+
+    def resize(self, seconds):
+        """New length; keeps the most recent audio that still fits."""
+        self.seconds = float(seconds)
+        with self.lock:
+            if not self.samplerate:
+                return
+            keep = self._ordered()
+            cap = max(1, int(self._clamped_seconds() * self.samplerate))
+            keep = keep[-cap:]
+            self.ring = np.zeros(cap, dtype=np.float32)
+            self.ring[:keep.shape[0]] = keep
+            self.write, self.filled = keep.shape[0] % cap, keep.shape[0]
+
+    def stop(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+    def pop_peak(self):
+        with self.lock:
+            peak, self.peak = self.peak, 0.0
+        return peak
+
+    def filled_seconds(self):
+        return self.filled / max(1, self.samplerate)
+
+
 class Trainer:
     def __init__(self):
         self.model_lock = threading.Lock()
@@ -2599,6 +2715,7 @@ class Trainer:
 # -------------------------------------------------------------------------------------------------
 
 MIC_SOURCE_LABEL = "Live microphone input"
+ZERO_CROSSING_SEARCH_S = 0.005                         # selections snap to a zero crossing within +-5 ms
 PREVIEW_SAME_DEVICE_LABEL = "Same as live inference"   # Listen button follows the live output device
 
 
@@ -3051,9 +3168,12 @@ class AudioPreview:
         self.row = None
         self.offset_s = 0.0          # start of the played range within the entry
         self.error = ""
+        self.source = "entry"
+        self.loop = False            # read by the audio callback, so it can be switched while playing
 
-    def play(self, audio, device_id, name=None, row=None, offset_s=0.0):
+    def play(self, audio, device_id, name=None, row=None, offset_s=0.0, source="entry"):
         self.stop()
+        self.source = source         # "entry" (audio file list) or "buffer" (live input buffer)
         audio = np.clip(np.ascontiguousarray(audio, dtype=np.float32).reshape(-1), -1.0, 1.0)
         if audio.size == 0:
             return False
@@ -3076,12 +3196,18 @@ class AudioPreview:
         return True
 
     def _callback(self, outdata, frames, time_info, status):
-        take = max(0, min(frames, self.audio.size - self.pos))
-        outdata[:take, 0] = self.audio[self.pos:self.pos + take]
-        outdata[take:, 0] = 0.0
-        self.pos += take
-        if self.pos >= self.audio.size:
-            raise sd.CallbackStop
+        n, size = 0, self.audio.size
+        while n < frames:
+            take = max(0, min(frames - n, size - self.pos))
+            outdata[n:n + take, 0] = self.audio[self.pos:self.pos + take]
+            n += take
+            self.pos += take
+            if self.pos >= size:
+                if self.loop and size > 0:   # loop: wrap around (the short end ramps keep the seam click-free)
+                    self.pos = 0
+                    continue
+                outdata[n:, 0] = 0.0
+                raise sd.CallbackStop
 
     @property
     def active(self):
@@ -3914,6 +4040,346 @@ class RemoveAudioDialog(QtWidgets.QDialog):
         self.ok_btn.setEnabled(bool(rows))
 
 
+AUDIO_EXTENSIONS = (".wav", ".aif", ".aiff", ".aifc", ".flac", ".ogg", ".mp3")
+
+
+def audio_paths_from_mime(mime):
+    """Audio files in a drag-and-drop payload; a dropped folder contributes the audio files directly inside it."""
+    paths = []
+    if mime is None or not mime.hasUrls():
+        return paths
+    for url in mime.urls():
+        path = url.toLocalFile()
+        if not path:
+            continue
+        if os.path.isdir(path):
+            try:
+                names = sorted(os.listdir(path))
+            except OSError:
+                continue
+            paths += [os.path.join(path, n) for n in names
+                      if n.lower().endswith(AUDIO_EXTENSIONS) and not n.startswith(".")]
+        elif path.lower().endswith(AUDIO_EXTENSIONS):
+            paths.append(path)
+    return paths
+
+
+def snap_to_zero_crossing(audio, index, radius):
+    """Nearest sample within +-radius where the waveform changes sign (the first sample after the crossing).
+    The very start and end of the audio are kept as they are."""
+    n = int(audio.shape[0])
+    index = int(min(max(int(index), 0), n))
+    if index <= 0 or index >= n or radius <= 0:
+        return index
+    lo, hi = max(1, index - radius), min(n - 1, index + radius)
+    signs = np.signbit(audio[lo - 1:hi + 1])
+    crossings = np.nonzero(signs[1:] != signs[:-1])[0] + lo
+    if crossings.size == 0:
+        return index
+    return int(crossings[np.argmin(np.abs(crossings - index))])
+
+
+def _spectrogram_lut():
+    """256-entry dark-to-bright colour map (magma-like) as 0xffRRGGBB values."""
+    anchors = np.array([(0, 0, 4), (40, 11, 84), (101, 21, 110), (159, 42, 99), (212, 72, 66),
+                        (245, 125, 21), (250, 193, 39), (252, 255, 164)], dtype=np.float64)
+    x = np.linspace(0, len(anchors) - 1, 256)
+    rgb = np.stack([np.interp(x, np.arange(len(anchors)), anchors[:, c]) for c in range(3)], axis=1)
+    rgb = rgb.round().astype(np.uint32)
+    return (0xff000000 | (rgb[:, 0] << 16) | (rgb[:, 1] << 8) | rgb[:, 2]).astype(np.uint32)
+
+
+SPECTROGRAM_LUT = _spectrogram_lut()
+
+
+class AudioView(QtWidgets.QWidget):
+    """Waveform (and optionally a log-frequency spectrogram) of one mono signal, with a draggable selection.
+
+    Drag to select, click to select everything, double-click to zoom out and select everything,
+    Ctrl/Cmd + wheel to zoom, Shift + wheel (or horizontal scrolling) to move along the zoomed signal.
+    Audio files can be dropped onto the view.
+    """
+    selection_changed = QtCore.pyqtSignal(int, int)    # final selection in samples (on mouse release)
+    interaction_started = QtCore.pyqtSignal()          # mouse pressed: e.g. hold a scrolling live view
+    files_dropped = QtCore.pyqtSignal(list)
+    BG, WAVE, AXIS = QtGui.QColor("#1b1d22"), QtGui.QColor("#7fc8f8"), QtGui.QColor("#3a3f48")
+    SEL_FILL, SEL_EDGE = QtGui.QColor(255, 255, 255, 46), QtGui.QColor("#ffd166")
+    PLAYHEAD, TEXT = QtGui.QColor("#ef476f"), QtGui.QColor("#c8ccd4")
+
+    def __init__(self, spectrogram=True, accept_drops=True, empty_text="No audio"):
+        super().__init__()
+        self.audio = np.zeros(0, dtype=np.float32)
+        self.sr = audio_sample_rate
+        self.show_spectrogram = bool(spectrogram)
+        self.empty_text = empty_text
+        self.v0 = self.v1 = 0                       # visible sample range
+        self.sel = None                             # (a, b) in samples; None = everything
+        self.playhead = None
+        self._drag_from = None
+        self._peaks_key = self._peaks = None
+        self._spec_key = self._spec_img = None
+        self.setMinimumHeight(170 if spectrogram else 100)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        self.setAcceptDrops(bool(accept_drops))
+        self.setToolTip("Drag: select | click: select all | double-click: zoom out | "
+                        "Ctrl/Cmd + wheel: zoom | Shift + wheel: scroll")
+
+    def sizeHint(self):
+        return QtCore.QSize(600, 220 if self.show_spectrogram else 120)
+
+    # ------------------------------------------------------------------ data
+    def set_audio(self, audio, sr=None, keep_view=False):
+        self.audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        self.sr = int(sr or audio_sample_rate)
+        n = self.audio.shape[0]
+        if not keep_view or not (0 <= self.v0 < self.v1 <= n):
+            self.v0, self.v1 = 0, n
+        if self.sel is not None and self.sel[1] > n:
+            self.sel = None
+        self._peaks_key = self._spec_key = None
+        self.update()
+
+    def set_selection(self, a, b):
+        n = self.audio.shape[0]
+        a, b = int(max(0, min(a, n))), int(max(0, min(b, n)))
+        sel = None if (b <= a or (a == 0 and b == n)) else (a, b)
+        if sel != self.sel:
+            self.sel = sel
+            self.update()
+
+    def selection(self):
+        return self.sel if self.sel is not None else (0, int(self.audio.shape[0]))
+
+    def set_playhead(self, sample):
+        sample = None if sample is None else int(sample)
+        if sample != self.playhead:
+            self.playhead = sample
+            self.update()
+
+    def set_spectrogram(self, on):
+        self.show_spectrogram = bool(on)
+        self.setMinimumHeight(170 if on else 100)
+        self.update()
+
+    # ------------------------------------------------------------------ geometry
+    def _rects(self):
+        r = self.rect().adjusted(0, 0, -1, -1)
+        if not self.show_spectrogram:
+            return r, None
+        h = max(30, int(r.height() * 0.38))
+        return QtCore.QRect(r.left(), r.top(), r.width(), h), QtCore.QRect(r.left(), r.top() + h + 1,
+                                                                          r.width(), r.height() - h - 1)
+
+    def _x_to_sample(self, x):
+        w = max(1, self.width() - 1)
+        s = self.v0 + (x / w) * (self.v1 - self.v0)
+        return int(round(min(max(s, 0), self.audio.shape[0])))
+
+    def _sample_to_x(self, s):
+        span = max(1, self.v1 - self.v0)
+        return (s - self.v0) / span * (self.width() - 1)
+
+    # ------------------------------------------------------------------ rendering
+    def _column_peaks(self, width):
+        key = (self.v0, self.v1, width, id(self.audio), self.audio.shape[0])
+        if key == self._peaks_key:
+            return self._peaks
+        seg = self.audio[self.v0:self.v1]
+        m = seg.shape[0]
+        if m >= width * 2:
+            edges = np.linspace(0, m, width + 1).astype(np.int64)[:-1]
+            lo, hi = np.minimum.reduceat(seg, edges), np.maximum.reduceat(seg, edges)
+        else:                                       # zoomed in: fewer samples than pixels
+            pos = np.linspace(0, max(0, m - 1), width)
+            vals = np.interp(pos, np.arange(m), seg) if m > 1 else np.full(width, seg[0] if m else 0.0)
+            nxt = np.append(vals[1:], vals[-1])
+            lo, hi = np.minimum(vals, nxt), np.maximum(vals, nxt)
+        self._peaks_key, self._peaks = key, (lo, hi)
+        return self._peaks
+
+    def _spectrogram_image(self, width, height):
+        key = (self.v0, self.v1, width, height, id(self.audio), self.audio.shape[0], self.sr)
+        if key == self._spec_key:
+            return self._spec_img
+        n = self.audio.shape[0]
+        nfft = 1024 if self.sr >= 32000 else 512
+        centers = (self.v0 + (np.arange(width) + 0.5) * (self.v1 - self.v0) / width).astype(np.int64)
+        idx = centers[:, None] + (np.arange(nfft) - nfft // 2)[None, :]
+        frames = np.where((idx >= 0) & (idx < n), self.audio[np.clip(idx, 0, n - 1)], 0.0)
+        mag = np.abs(np.fft.rfft(frames * np.hanning(nfft)[None, :].astype(np.float32), axis=1))
+        level = np.clip((20.0 * np.log10(mag / (nfft / 4.0) + 1e-9) + 100.0) / 100.0, 0.0, 1.0)
+        f_lo, f_hi = 30.0, self.sr / 2.0                # log-frequency rows, top = highest frequency
+        freqs = f_lo * (f_hi / f_lo) ** (np.arange(height)[::-1] / max(1, height - 1))
+        bins = np.clip(freqs * nfft / self.sr, 0, nfft // 2 - 1)
+        b0 = bins.astype(np.int64)
+        frac = (bins - b0).astype(np.float32)
+        rows = level[:, b0] * (1.0 - frac) + level[:, b0 + 1] * frac        # (width, height)
+        argb = np.ascontiguousarray(SPECTROGRAM_LUT[(rows.T * 255).astype(np.uint8)])
+        img = QtGui.QImage(argb.data, width, height, 4 * width, QtGui.QImage.Format_RGB32).copy()
+        self._spec_key, self._spec_img = key, img
+        return img
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.fillRect(self.rect(), self.BG)
+        wave_r, spec_r = self._rects()
+        n = self.audio.shape[0]
+        if n == 0 or self.v1 <= self.v0:
+            p.setPen(self.TEXT)
+            p.drawText(self.rect(), QtCore.Qt.AlignCenter, self.empty_text)
+            return
+        width = max(1, wave_r.width())
+        lo, hi = self._column_peaks(width)
+        mid, half = wave_r.center().y(), wave_r.height() / 2.0 - 2
+        p.setPen(self.AXIS)
+        p.drawLine(wave_r.left(), mid, wave_r.right(), mid)
+        p.setPen(self.WAVE)
+        y_hi, y_lo = mid - np.clip(hi, -1, 1) * half, mid - np.clip(lo, -1, 1) * half
+        p.drawLines([QtCore.QLineF(x + wave_r.left(), y_hi[x], x + wave_r.left(), y_lo[x] + 0.5)
+                     for x in range(width)])
+        if spec_r is not None and spec_r.height() > 4:
+            p.drawImage(spec_r, self._spectrogram_image(max(1, spec_r.width()), spec_r.height()))
+            p.setPen(self.TEXT)
+            f_lo, f_hi = 30.0, self.sr / 2.0
+            for f, label in ((100, "100"), (1000, "1k"), (10000, "10k")):
+                if f < f_hi:
+                    y = spec_r.bottom() - math.log(f / f_lo) / math.log(f_hi / f_lo) * spec_r.height()
+                    p.drawText(QtCore.QPointF(spec_r.left() + 3, y + 4), label)
+        if self.sel is not None:
+            xa, xb = self._sample_to_x(self.sel[0]), self._sample_to_x(self.sel[1])
+            p.fillRect(QtCore.QRectF(xa, 0, max(1.0, xb - xa), self.height()), self.SEL_FILL)
+            p.setPen(self.SEL_EDGE)
+            p.drawLine(QtCore.QLineF(xa, 0, xa, self.height()))
+            p.drawLine(QtCore.QLineF(xb, 0, xb, self.height()))
+        if self.playhead is not None and self.v0 <= self.playhead <= self.v1:
+            p.setPen(QtGui.QPen(self.PLAYHEAD, 2))
+            x = self._sample_to_x(self.playhead)
+            p.drawLine(QtCore.QLineF(x, 0, x, self.height()))
+        p.setPen(self.TEXT)
+        text = f"{self.v0 / self.sr:.2f} - {self.v1 / self.sr:.2f} s"
+        if self.sel is not None:
+            text = (f"selection {self.sel[0] / self.sr:.3f} - {self.sel[1] / self.sr:.3f} s "
+                    f"({(self.sel[1] - self.sel[0]) / self.sr:.3f} s)   |   " + text)
+        p.drawText(wave_r.adjusted(4, 2, -4, 0), QtCore.Qt.AlignRight | QtCore.Qt.AlignTop, text)
+
+    # ------------------------------------------------------------------ interaction
+    def mousePressEvent(self, event):
+        if event.button() != QtCore.Qt.LeftButton or self.audio.shape[0] == 0:
+            return super().mousePressEvent(event)
+        self.interaction_started.emit()
+        self._drag_from = self._x_to_sample(event.pos().x())
+        self._drag_x = event.pos().x()
+        self.sel = None
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_from is None:
+            return super().mouseMoveEvent(event)
+        s = self._x_to_sample(event.pos().x())
+        a, b = sorted((self._drag_from, s))
+        self.sel = (a, b) if b > a else None
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_from is None:
+            return super().mouseReleaseEvent(event)
+        moved = abs(event.pos().x() - self._drag_x) >= 3
+        self._drag_from = None
+        a, b = self.sel if (moved and self.sel is not None) else (0, int(self.audio.shape[0]))
+        self.set_selection(a, b)
+        self.selection_changed.emit(int(a), int(b))
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != QtCore.Qt.LeftButton or self.audio.shape[0] == 0:
+            return super().mouseDoubleClickEvent(event)
+        self.v0, self.v1 = 0, int(self.audio.shape[0])
+        self.set_selection(self.v0, self.v1)
+        self.selection_changed.emit(self.v0, self.v1)
+        self.update()
+
+    def wheelEvent(self, event):
+        n = self.audio.shape[0]
+        mods = event.modifiers()
+        dy, dx = event.angleDelta().y(), event.angleDelta().x()
+        if n == 0 or not (mods & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier) or dx):
+            event.ignore()                          # plain wheel: scroll the surrounding tab
+            return
+        span = self.v1 - self.v0
+        if mods & QtCore.Qt.ControlModifier and dy:
+            factor = 0.8 ** (dy / 120.0)
+            new_span = int(min(n, max(64, span * factor)))
+            anchor = self._x_to_sample(event.pos().x())
+            frac = (anchor - self.v0) / max(1, span)
+            v0 = int(round(anchor - frac * new_span))
+        else:
+            delta = dx if dx else dy
+            v0, new_span = int(self.v0 - delta / 120.0 * span * 0.1), span
+        v0 = max(0, min(v0, n - new_span))
+        self.v0, self.v1 = v0, v0 + new_span
+        self.update()
+        event.accept()
+
+    def dragEnterEvent(self, event):
+        if audio_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if audio_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = audio_paths_from_mime(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+
+
+class LiveBufferPanel(QtWidgets.QWidget):
+    """Live input buffer: start/stop, hold, waveform view with selection, listen and add to the training set.
+    Exists twice when shown in the Common tab; the GUI pushes the same state into every instance."""
+    def __init__(self, gui):
+        super().__init__()
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        row = QtWidgets.QHBoxLayout()
+        self.start_btn = QtWidgets.QPushButton("Start buffering")
+        self.start_btn.setToolTip("Continuously write the audio input device ('Audio input device' above) into the "
+                                  "buffer; the oldest audio is overwritten when the buffer is full.")
+        self.start_btn.clicked.connect(lambda *_: gui.start_buffering())
+        self.stop_btn = QtWidgets.QPushButton("Stop buffering")
+        self.stop_btn.clicked.connect(lambda *_: gui.stop_buffering())
+        self.hold_btn = QtWidgets.QPushButton("Hold view")
+        self.hold_btn.setCheckable(True)
+        self.hold_btn.setToolTip("Freeze the view to select a passage; buffering continues in the background. "
+                                 "Starting a selection holds the view automatically.")
+        self.hold_btn.clicked.connect(lambda on: gui.set_buffer_hold(bool(on)))
+        self.spec_chk = QtWidgets.QCheckBox("Spectrogram")
+        self.spec_chk.toggled.connect(lambda on: gui.set_buffer_spectrogram(bool(on)))
+        for w in (self.start_btn, self.stop_btn, self.hold_btn):
+            row.addWidget(w)
+        row.addWidget(self.spec_chk)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.status = QtWidgets.QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        lay.addWidget(self.status)
+        self.view = AudioView(spectrogram=False, accept_drops=False, empty_text="Buffer is empty")
+        self.view.interaction_started.connect(gui.on_buffer_interaction)
+        self.view.selection_changed.connect(lambda a, b, v=self.view: gui.on_buffer_selection(a, b, v))
+        lay.addWidget(self.view)
+        row2 = QtWidgets.QHBoxLayout()
+        self.listen_btn = QtWidgets.QPushButton("Listen to selection")
+        self.listen_btn.clicked.connect(lambda *_: gui.toggle_buffer_preview())
+        self.add_btn = QtWidgets.QPushButton("Add selection to training set")
+        self.add_btn.setToolTip("Saves the selection as a WAV file in the Data/audio folder, adds it to the audio "
+                                "file list and ticks it for training.")
+        self.add_btn.clicked.connect(lambda *_: gui.add_buffer_selection())
+        row2.addWidget(self.listen_btn)
+        row2.addWidget(self.add_btn)
+        lay.addLayout(row2)
+
+
 class AudioFilesPanel(QtWidgets.QWidget):
     """Checkable list of training entries plus the 'Add audio files...' button (can exist twice: tab + Common)."""
     toggled = QtCore.pyqtSignal(int, bool)
@@ -3922,13 +4388,16 @@ class AudioFilesPanel(QtWidgets.QWidget):
     remove_requested = QtCore.pyqtSignal()
     listen_requested = QtCore.pyqtSignal()           # Listen / Stop button: toggle in-place listening
     listen_row_requested = QtCore.pyqtSignal(int)    # double-click / Return on an entry: listen to it from the start
+    files_dropped = QtCore.pyqtSignal(list)          # audio files dragged from the Finder / Explorer onto the list
 
     def __init__(self):
         super().__init__()
+        self.setAcceptDrops(True)                    # the list itself does not take drops, so they arrive here
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.list = QtWidgets.QListWidget()
         self.list.setMinimumHeight(200)
+        self.list.setToolTip("Drag audio files or folders here to add them.")
         self.list.itemChanged.connect(
             lambda item: self.toggled.emit(self.list.row(item), item.checkState() == QtCore.Qt.Checked))
         self.list.currentRowChanged.connect(self.selected)
@@ -3947,6 +4416,20 @@ class AudioFilesPanel(QtWidgets.QWidget):
         buttons.addWidget(self.add_btn)
         buttons.addWidget(self.remove_btn)
         lay.addLayout(buttons)
+
+    def dragEnterEvent(self, event):
+        if audio_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event):
+        if audio_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = audio_paths_from_mime(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
 
     def set_listening(self, text, playing_row=None):
         """Button label, and the entry that is being listened to shown in bold."""
@@ -5589,7 +6072,26 @@ class LiveGUI(QtWidgets.QWidget):
         p.remove_requested.connect(self.remove_audio_files)
         p.listen_requested.connect(self.toggle_preview)
         p.listen_row_requested.connect(self.start_preview)
+        p.files_dropped.connect(lambda paths: self._import_paths(paths, origin="drag_and_drop"))
         return p
+
+    def make_file_view(self):
+        v = AudioView(spectrogram=True, empty_text="Select an audio file  -  or drop audio files here")
+        v.selection_changed.connect(self.on_view_selection)
+        v.files_dropped.connect(lambda paths: self._import_paths(paths, origin="drag_and_drop"))
+        return v
+
+    def file_views(self):
+        m = self.elements["data.view"].mirror
+        return [self.file_view] + ([m] if m is not None else [])
+
+    def fill_file_view(self, view):
+        """Common-tab copy: same audio, selection and zoom as the Data selection tab's view."""
+        src = self.file_view
+        view.set_audio(src.audio, src.sr)
+        view.v0, view.v1 = src.v0, src.v1
+        a, b = src.selection()
+        view.set_selection(a, b)
 
     def audio_panels(self):
         m = self.elements["data.files"].mirror
@@ -5613,6 +6115,11 @@ class LiveGUI(QtWidgets.QWidget):
             dl, "data", "data.files", "Audio files",
             self.make_file_panel, update_fn=self.fill_panel)
         self.file_list = self.file_panel.list
+        self.file_view = self.add_widget_element(
+            dl, "data", "data.view", "Selected entry: waveform and spectrogram",
+            self.make_file_view, update_fn=self.fill_file_view)
+        self._exact_sel = None            # (row, start sample, end sample): exact, zero-crossing-snapped selection
+        self._setting_range_from_view = False
 
         form = QtWidgets.QFormLayout()
         self.preview_dev_map, preview_names = [None], [PREVIEW_SAME_DEVICE_LABEL]
@@ -5626,6 +6133,15 @@ class LiveGUI(QtWidgets.QWidget):
             on_change=lambda *_: self.on_preview_device_changed())
         self.preview_dev_combo.setToolTip("Output for the 'Listen' button, e.g. headphones for cueing during a "
                                           "performance. 'Same as live inference' follows the live output device.")
+        self.preview_loop = self.add_element(
+            form, "data", "data.preview_loop", "Listen: loop",
+            checkbox_factory(False), on_change=self.on_preview_loop_changed)
+        self.preview_loop.setToolTip("Repeat the selection while listening (audio files and live input buffer).")
+        self.preview_autoplay = self.add_element(
+            form, "data", "data.preview_autoplay", "Listen: autoplay on selection",
+            checkbox_factory(False))
+        self.preview_autoplay.setToolTip("Start listening from the beginning of the selection as soon as a "
+                                         "selection is finished (mouse released) or another entry is chosen.")
         self.chunk_on_load = self.add_element(
             form, "data", "data.chunk_on_load", "Duration of segments created from new audio files",
             lambda: dspin(default_audio_chunk_seconds, 0, 100000, 1.0, 2, visible_max=60.0),
@@ -5639,10 +6155,22 @@ class LiveGUI(QtWidgets.QWidget):
         self.range_end = self.add_element(
             form, "data", "data.range_end", "Selected audio file: end (s)",
             lambda: dspin(0, 0, 1e5, 1.0, 2, visible_max=60), on_change=self.on_range_changed)
+        self.zero_crossings = self.add_element(
+            form, "data", "data.zero_crossings", "Snap selections to zero crossings",
+            checkbox_factory(True), on_change=self.on_range_changed)
+        self.zero_crossings.setToolTip("Moves the start and end of every selection (audio files and live input "
+                                       "buffer) to the nearest zero crossing within 5 ms: no clicks at the cuts.")
         dl.addLayout(form)
+        buttons = QtWidgets.QHBoxLayout()
         self.split_btn = QtWidgets.QPushButton("Split selected into _1, _2, ...")
         self.split_btn.clicked.connect(self.split_selected)
-        dl.addWidget(self.split_btn)
+        self.save_sel_btn = QtWidgets.QPushButton("Save selection as audio file")
+        self.save_sel_btn.setToolTip("Writes the selected range as a new WAV file into the Data/audio folder and "
+                                     "adds it to the audio file list.")
+        self.save_sel_btn.clicked.connect(self.save_selection_as_file)
+        buttons.addWidget(self.split_btn)
+        buttons.addWidget(self.save_sel_btn)
+        dl.addLayout(buttons)
         self.range_info = QtWidgets.QLabel(
             "Select an audio file, choose a range with start and end, set the segment duration "
             "(0 = one single segment), then click Split. The original entry is never cut away.")
@@ -5650,6 +6178,7 @@ class LiveGUI(QtWidgets.QWidget):
         dl.addWidget(self.range_info)
         root.addWidget(box)
         self.build_mic_panel(root)
+        self.build_buffer_panel(root)
         root.addStretch(1)
         return tab
 
@@ -5906,7 +6435,8 @@ class LiveGUI(QtWidgets.QWidget):
         row = self.file_list.currentRow()
         if row < 0:
             return
-        start, end = float(self.range_start.value()), float(self.range_end.value())
+        a, b = self.selection_samples()                    # exact, zero-crossing-snapped selection
+        start, end = a / audio_sample_rate, b / audio_sample_rate
         if end <= start:
             QtWidgets.QMessageBox.warning(self, "Invalid range",
                                           "Set end > start to choose the part of the selected audio file.")
@@ -5946,7 +6476,7 @@ class LiveGUI(QtWidgets.QWidget):
 
     # ---------------------------------------------------------------- In-place listening (audio file list)
     def toggle_preview(self):
-        if self.preview.stream is not None:
+        if self.preview.stream is not None and self.preview.source == "entry":
             self.stop_preview("user")
         else:
             self.start_preview(self.file_list.currentRow())
@@ -5957,47 +6487,68 @@ class LiveGUI(QtWidgets.QWidget):
         dev = self.preview_dev_map[i] if 0 <= i < len(self.preview_dev_map) else None
         return self.engine.device_id if dev is None else dev
 
-    def on_preview_device_changed(self):
-        if self.preview.stream is not None:                 # restart the current entry on the new device
-            row = self._preview_row()
-            self.stop_preview("device_changed")
-            if row is not None:
-                self.start_preview(row)
+    def on_preview_loop_changed(self, *_):
+        self.preview.loop = self.preview_loop.isChecked()    # takes effect immediately, also while playing
 
-    def start_preview(self, row):
-        """Play the original audio of a list entry; for the selected entry only its start/end range."""
+    def _autoplay(self):
+        """Autoplay is on and the change came from the user (not from loading a configuration or a replay)."""
+        return (hasattr(self, "preview_autoplay") and self.preview_autoplay.isChecked()
+                and not self._loading and not self._replay_running)
+
+    def on_preview_device_changed(self):
+        if self.preview.stream is None:
+            return
+        if self.preview.source == "buffer":                 # restart on the new device
+            self.stop_preview("device_changed")
+            self.start_buffer_preview()
+            return
+        row = self._preview_row()
+        self.stop_preview("device_changed")
+        if row is not None:
+            self.start_preview(row)
+
+    @staticmethod
+    def _entry_audio(row):
+        """(numpy float32 audio of a training entry at 48 kHz, name) or (None, None)."""
         with store.lock:
             if row is None or not 0 <= row < len(store.waves):
-                return
+                return None, None
             wave, name = store.waves[row], store.names[row]
-        audio = wave.detach().float().cpu().numpy() if torch.is_tensor(wave) else np.asarray(wave, dtype=np.float32)
-        start_s = 0.0
+        audio = wave.detach().float().cpu().numpy() if torch.is_tensor(wave) else np.asarray(wave, np.float32)
+        return audio, name
+
+    def start_preview(self, row):
+        """Play the original audio of a list entry; for the selected entry only its selection."""
+        audio, name = self._entry_audio(row)
+        if audio is None:
+            return
+        a = 0
         if row == self.file_list.currentRow():
-            start_s, end_s = float(self.range_start.value()), float(self.range_end.value())
-            a, b = int(round(start_s * audio_sample_rate)), int(round(end_s * audio_sample_rate))
-            if b >= audio.size - audio_sample_rate // 100:   # the spin boxes round to 0.01 s: keep the real end
-                b = audio.size
+            a, b = self.selection_samples()
             if b > a:
-                audio = audio[max(0, a):min(audio.size, b)]
+                audio = audio[a:b]
             else:
-                start_s = 0.0
+                a = 0
         if self.preview.stream is not None:
             self.stop_preview("switched")
         device_id = self.preview_device_id()
-        if self.preview.play(audio, device_id, name=name, row=row, offset_s=start_s):
+        self.preview.loop = self.preview_loop.isChecked()
+        if self.preview.play(audio, device_id, name=name, row=row, offset_s=a / audio_sample_rate, source="entry"):
             self.experiment_logger.event("data.entry_preview_started", "user", {
-                "entry": self._log_entry_description(row), "start_seconds": start_s,
+                "entry": self._log_entry_description(row), "start_seconds": a / audio_sample_rate,
                 "duration_s": round(self.preview.duration(), 3), "output_device_id": device_id})
         else:
             self.range_info.setText(f"Could not play on the selected output device: {self.preview.error}")
         self._update_preview_ui()
 
     def stop_preview(self, reason="user"):
-        name, row = self.preview.name, self.preview.row
+        name, row, source = self.preview.name, self.preview.row, self.preview.source
         played = self.preview.stop()
         if played is not None:
-            self.experiment_logger.event("data.entry_preview_stopped", "user" if reason == "user" else "audio", {
-                "entry_name": name, "row": row, "played_s": round(played, 3), "reason": reason})
+            self.experiment_logger.event(
+                "data.entry_preview_stopped" if source == "entry" else "data.buffer_preview_stopped",
+                "user" if reason == "user" else "audio",
+                {"entry_name": name, "row": row, "played_s": round(played, 3), "reason": reason})
         self._update_preview_ui()
 
     def _preview_row(self):
@@ -6010,29 +6561,160 @@ class LiveGUI(QtWidgets.QWidget):
 
     def _update_preview_ui(self):
         p = self.preview
-        if p.stream is not None and not p.active:          # reached the end of the entry
+        if p.stream is not None and not p.active:          # reached the end
             self.stop_preview("finished")
             return
-        row = None
+        row, entry_text, buffer_text = None, "Listen", "Listen to selection"
         if p.stream is not None:
-            row = self._preview_row()
-            if row is None:                                 # the entry was removed from the list
-                self.stop_preview("entry_removed")
-                return
-            p.row = row
-            text = f"Stop  {p.offset_s + p.elapsed():.1f} / {p.offset_s + p.duration():.1f} s"
-        else:
-            text = "Listen"
+            progress = f"Stop  {p.offset_s + p.elapsed():.1f} / {p.offset_s + p.duration():.1f} s"
+            if p.source == "entry":
+                row = self._preview_row()
+                if row is None:                             # the entry was removed from the list
+                    self.stop_preview("entry_removed")
+                    return
+                p.row, entry_text = row, progress
+            else:
+                buffer_text = progress
+            if not self.playhead_timer.isActive():
+                self.playhead_timer.start()
         for panel in self.audio_panels():
-            panel.set_listening(text, row)
+            panel.set_listening(entry_text, row)
+        for panel in self.buffer_panels():
+            if panel.listen_btn.text() != buffer_text:
+                panel.listen_btn.setText(buffer_text)
+
+    def _update_playheads(self):
+        """Fast timer while listening: moves the red playhead line in the views."""
+        p = self.preview
+        playing = p.stream is not None and p.active
+        t = p.offset_s + p.elapsed() if playing else 0.0
+        show_entry = playing and p.source == "entry" and p.row == self.file_list.currentRow()
+        for v in self.file_views():
+            v.set_playhead(int(t * v.sr) if show_entry else None)
+        show_buffer = playing and p.source == "buffer" and (self._buffer_hold or not self.live_buffer.active)
+        for panel in self.buffer_panels():
+            panel.view.set_playhead(int(t * panel.view.sr) if show_buffer else None)
+        if not playing:
+            self.playhead_timer.stop()
+
+    # ---------------------------------------------------------------- selection (view <-> start/end fields)
+    def _snap_enabled(self):
+        return hasattr(self, "zero_crossings") and self.zero_crossings.isChecked()
+
+    def _snap(self, audio, a, b, sr):
+        n = int(audio.shape[0])
+        if self._snap_enabled():
+            radius = int(ZERO_CROSSING_SEARCH_S * sr)
+            a, b = snap_to_zero_crossing(audio, a, radius), snap_to_zero_crossing(audio, b, radius)
+        return (int(a), int(b)) if b > a else (0, n)
+
+    def selection_samples(self):
+        """(start, end) in samples of the selected entry: exact (zero-crossing-snapped) selection."""
+        row = self.file_list.currentRow()
+        n = int(self.file_view.audio.shape[0])
+        if self._exact_sel is not None and self._exact_sel[0] == row:
+            return self._exact_sel[1], self._exact_sel[2]
+        return 0, n
+
+    def _selection_from_fields(self):
+        audio, sr = self.file_view.audio, audio_sample_rate
+        n = int(audio.shape[0])
+        a = int(round(float(self.range_start.value()) * sr))
+        b = int(round(float(self.range_end.value()) * sr))
+        if b >= n - sr // 100:                   # the fields round to 0.01 s: keep the real end
+            b = n
+        a = max(0, min(a, n))
+        if b <= a:
+            return a, b                          # invalid range: Split reports it
+        return self._snap(audio, a, b, sr)
+
+    def on_view_selection(self, a, b):
+        row = self.file_list.currentRow()
+        audio = self.file_view.audio
+        n = int(audio.shape[0])
+        if row < 0 or n == 0:
+            return
+        if (a, b) != (0, n):
+            a, b = self._snap(audio, a, b, audio_sample_rate)
+        self._exact_sel = (row, a, b)
+        self._setting_range_from_view = True
+        try:
+            self.range_start.setValue(a / audio_sample_rate)
+            self.range_end.setValue(b / audio_sample_rate)
+        finally:
+            self._setting_range_from_view = False
+        self._range_updated()
+        listening = self.preview.stream is not None and self.preview.source == "entry" and self.preview.row == row
+        if listening or self._autoplay():
+            self.start_preview(row)                         # play the new selection from its start
+
+    def on_range_changed(self, *_):
+        if not hasattr(self, "file_view") or not hasattr(self, "zero_crossings"):
+            return
+        if not self._setting_range_from_view:
+            row = self.file_list.currentRow()
+            if row >= 0 and self.file_view.audio.shape[0]:
+                a, b = self._selection_from_fields()
+                self._exact_sel = (row, a, b)
+        self._range_updated()
+
+    def _range_updated(self):
+        a, b = self.selection_samples()
+        for v in self.file_views():
+            v.set_selection(a, b)
+        chunk = float(self.chunk_on_load.value())
+        start, end = a / audio_sample_rate, b / audio_sample_rate
+        if chunk > 0:
+            self.range_info.setText(f"Selection {start:.3f}-{end:.3f} s. Split cuts it into segments of "
+                                    f"{chunk:.2f} s (_1, _2, ...); the last one may be shorter.")
+        else:
+            self.range_info.setText(f"Segment duration is 0: Split creates one single segment from {start:.3f} s "
+                                    f"to {end:.3f} s ({max(0.0, end - start):.3f} s).")
+
+    @staticmethod
+    def _unique_audio_path(folder, name):
+        os.makedirs(folder, exist_ok=True)
+        stem, ext = os.path.splitext(name)
+        stem = re.sub(r'[\\/:*?"<>|]+', "_", stem).strip() or "audio"
+        path, k = os.path.join(folder, stem + ext), 2
+        while os.path.exists(path):
+            path, k = os.path.join(folder, f"{stem}_{k}{ext}"), k + 1
+        return path
+
+    def save_selection_as_file(self):
+        """Write the selection of the selected entry as a new WAV file next to the example audio and add it."""
+        row = self.file_list.currentRow()
+        audio, name = self._entry_audio(row)
+        if audio is None:
+            return
+        a, b = self.selection_samples()
+        if b - a < int(0.01 * audio_sample_rate):
+            self.range_info.setText("The selection is too short to be saved.")
+            return
+        sr = audio_sample_rate
+        path = self._unique_audio_path(
+            audio_data_path, f"{os.path.splitext(name)[0]}_{a / sr:.2f}-{b / sr:.2f}s.wav")
+        try:
+            write_audio_file(path, audio[a:b], sr)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Could not save the selection", f"{path}\n{exc}")
+            return
+        self.experiment_logger.event("data.selection_saved", "user", {
+            "entry": self._log_entry_description(row), "start_seconds": a / sr, "end_seconds": b / sr,
+            "filename": os.path.basename(path), "zero_crossings": self._snap_enabled()})
+        added = self._import_paths([path], origin="selection")
+        if added:
+            self.range_info.setText(f"Saved {os.path.basename(path)} ({(b - a) / sr:.3f} s) in Data/audio and added "
+                                    "it to the list (tick it to train on it).")
 
     def on_panel_selected(self, row, src):
         for p in self.audio_panels():
             if p is not src:
                 p.set_current(row)
         self.on_file_selected(row)
-        if self.preview.stream is not None and 0 <= row != self.preview.row:
-            self.start_preview(row)                         # browsing while listening: follow the selection
+        listening = self.preview.stream is not None and self.preview.source == "entry"
+        if row >= 0 and ((listening and row != self.preview.row) or self._autoplay()):
+            self.start_preview(row)                         # browsing while listening / autoplay: play this entry
         if (row >= 0 and not self._loading and not self._suppress_file_selection_log
                 and row != self._selected_file_shadow):
             self.experiment_logger.event("ui.training_entry_selected", "user", {
@@ -6040,9 +6722,16 @@ class LiveGUI(QtWidgets.QWidget):
         self._selected_file_shadow = row
 
     def on_file_selected(self, r):
-        if r < 0 or r >= len(store.waves):
+        audio, _ = self._entry_audio(r)
+        if audio is None:
             return
-        dur = store.waves[r].shape[0] / audio_sample_rate
+        n = int(audio.shape[0])
+        dur = n / audio_sample_rate
+        for v in self.file_views():
+            v.set_audio(audio, audio_sample_rate)
+            v.set_selection(0, n)
+            v.set_playhead(None)
+        self._exact_sel = (r, 0, n)
         for w in (self.range_start, self.range_end):
             w.blockSignals(True)
             w.setRange(0, dur)
@@ -6051,17 +6740,241 @@ class LiveGUI(QtWidgets.QWidget):
         for w in (self.range_start, self.range_end):
             w.blockSignals(False)
         self.refresh_mirrors("data.range_start", "data.range_end")
-        self.on_range_changed()
+        self._range_updated()
 
-    def on_range_changed(self, *_):
-        chunk = float(self.chunk_on_load.value())
-        start, end = self.range_start.value(), self.range_end.value()
-        if chunk > 0:
-            self.range_info.setText(f"Range {start:.2f}-{end:.2f} s. Split cuts it into segments of {chunk:.2f} s "
-                                    "(_1, _2, ...); the last one may be shorter.")
+    # ---------------------------------------------------------------- live input buffer
+    def build_buffer_panel(self, root):
+        self.live_buffer = LiveInputBuffer()
+        self._buffer_hold, self._buffer_sel, self._buffer_spectrogram = False, None, False
+        self._buffer_audio, self._buffer_sr = np.zeros(0, dtype=np.float32), audio_sample_rate
+        self._buffer_msg, self._buffer_level, self._buffer_ticks = "", 0.0, 0
+        box = QtWidgets.QGroupBox("Live input buffer")
+        lay = QtWidgets.QVBoxLayout(box)
+        hint = QtWidgets.QLabel(
+            "Continuously keeps the most recent seconds of the audio input device. Hold the view (or just start "
+            "dragging in it), select a passage, listen to it and add it to the training set.")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        form = QtWidgets.QFormLayout()
+        self.buffer_seconds = self.add_element(
+            form, "data", "data.buffer_seconds", "Live input buffer length (s)",
+            lambda: dspin(30.0, 1.0, LiveInputBuffer.MAX_SECONDS, 1.0, 1, visible_max=120.0),
+            on_change=self.on_buffer_seconds_changed)
+        self.live_buffer.seconds = float(self.buffer_seconds.value())
+        lay.addLayout(form)
+        self.buffer_panel = self.add_widget_element(
+            lay, "data", "data.buffer_panel", "Buffer view and selection",
+            lambda: LiveBufferPanel(self), update_fn=self.fill_buffer_panel)
+        root.addWidget(box)
+        self.buffer_timer = QtCore.QTimer(self)
+        self.buffer_timer.timeout.connect(self._buffer_tick)
+        self.buffer_timer.start(100)
+        self.playhead_timer = QtCore.QTimer(self)
+        self.playhead_timer.setInterval(30)
+        self.playhead_timer.timeout.connect(self._update_playheads)
+        self._update_buffer_ui()
+
+    def buffer_panels(self):
+        if not hasattr(self, "buffer_panel"):
+            return []
+        m = self.elements["data.buffer_panel"].mirror
+        return [self.buffer_panel] + ([m] if m is not None else [])
+
+    def fill_buffer_panel(self, panel):
+        panel.view.set_spectrogram(self._buffer_spectrogram)
+        panel.view.set_audio(self._buffer_audio, self._buffer_sr)
+        if self._buffer_sel is not None:
+            panel.view.set_selection(*self._buffer_sel)
+        self._update_buffer_ui()
+
+    def _show_buffer_audio(self, audio, sr):
+        self._buffer_audio, self._buffer_sr = audio, sr
+        for panel in self.buffer_panels():
+            panel.view.set_audio(audio, sr)
+            panel.view.set_selection(*(self._buffer_sel or (0, audio.shape[0])))
+
+    def _refresh_buffer_view(self):
+        audio, sr = self.live_buffer.snapshot()
+        if sr:
+            self._show_buffer_audio(audio, sr)
+
+    def start_buffering(self):
+        if self.live_buffer.active:
+            return
+        device_id = self.selected_mic_device_id()
+        if device_id is None:
+            QtWidgets.QMessageBox.warning(self, "No input device", "No audio input device is available.")
+            return
+        try:
+            self.live_buffer.start(device_id, float(self.buffer_seconds.value()))
+        except Exception as exc:
+            self._buffer_msg = str(exc)
+            self._update_buffer_ui()
+            return
+        self._buffer_hold, self._buffer_sel, self._buffer_msg = False, None, ""
+        self.experiment_logger.event("audio.buffer_started", "user", {
+            "device": self.mic_device_combo.currentText(), "samplerate": int(self.live_buffer.samplerate),
+            "channels": int(self.live_buffer.channels), "seconds": float(self.live_buffer.seconds)})
+        self._refresh_buffer_view()
+        self._update_buffer_ui()
+
+    def stop_buffering(self):
+        if not self.live_buffer.active:
+            return
+        self.live_buffer.stop()
+        if not self._buffer_hold:                 # show the final buffer contents
+            self._refresh_buffer_view()
+        self._buffer_hold = False
+        self.experiment_logger.event("audio.buffer_stopped", "user", {
+            "filled_seconds": round(self.live_buffer.filled_seconds(), 3),
+            "input_overflows": int(self.live_buffer.overflows)})
+        self._update_buffer_ui()
+
+    def set_buffer_hold(self, on):
+        self._buffer_hold = bool(on) and self.live_buffer.active
+        self._buffer_msg = ""
+        if not self._buffer_hold:                 # back to the scrolling view: the selection is gone
+            self._buffer_sel = None
+            if self.live_buffer.active:
+                self._refresh_buffer_view()
+        self._update_buffer_ui()
+
+    def on_buffer_interaction(self):
+        if self.live_buffer.active and not self._buffer_hold:
+            self.set_buffer_hold(True)            # the view stops scrolling while a passage is selected
+
+    def on_buffer_selection(self, a, b, view):
+        audio = self._buffer_audio
+        n = int(audio.shape[0])
+        if (a, b) != (0, n):
+            a, b = self._snap(audio, a, b, self._buffer_sr)
+        self._buffer_sel = None if (a, b) == (0, n) else (a, b)
+        for panel in self.buffer_panels():
+            panel.view.set_selection(a, b)
+        listening = self.preview.stream is not None and self.preview.source == "buffer"
+        if n and (listening or self._autoplay()):
+            self.start_buffer_preview()                     # play the new selection from its start
+        self._update_buffer_ui()
+
+    def set_buffer_spectrogram(self, on):
+        self._buffer_spectrogram = bool(on)
+        for panel in self.buffer_panels():
+            panel.view.set_spectrogram(on)
+        self._update_buffer_ui()
+
+    def on_buffer_seconds_changed(self, *_):
+        if not hasattr(self, "live_buffer"):
+            return
+        self.live_buffer.resize(float(self.buffer_seconds.value()))
+        if self.live_buffer.samplerate and not self._buffer_hold:
+            self._buffer_sel = None
+            self._refresh_buffer_view()
+        self._update_buffer_ui()
+
+    def _buffer_tick(self):
+        if not self.live_buffer.active:
+            return
+        self._buffer_level = self.live_buffer.pop_peak()
+        self._buffer_ticks += 1
+        seconds = self.live_buffer.seconds
+        every = 1 if seconds <= 60 else 2 if seconds <= 180 else 4    # long buffers: redraw less often
+        if not self._buffer_hold and self._buffer_ticks % every == 0:
+            self._refresh_buffer_view()
+        self._update_buffer_ui()
+
+    def _update_buffer_ui(self):
+        b = self.live_buffer
+        active, has_audio = b.active, self._buffer_audio.shape[0] > 0
+        if active:
+            level = 20 * math.log10(max(self._buffer_level, 1e-6))
+            text = (f"BUFFERING {b.filled_seconds():.1f} / {min(b.seconds, b.MAX_SECONDS):.1f} s | level {level:.0f} dBFS"
+                    f" | {b.samplerate} Hz | input overflows {b.overflows}" + (" | view held" if self._buffer_hold else ""))
+            if self._buffer_msg:
+                text += "\n" + self._buffer_msg
+        elif not self.mic_devices:
+            text = "No audio input device found."
         else:
-            self.range_info.setText(f"Segment duration is 0: Split creates one single segment from {start:.2f} s "
-                                    f"to {end:.2f} s ({max(0.0, end - start):.2f} s).")
+            text = self._buffer_msg or ("Stopped. Select a passage in the view." if has_audio else
+                                        "Idle. Choose an input device above and press Start buffering.")
+        if self._buffer_sel is not None:
+            a, e = self._buffer_sel
+            text += f"\nSelection {a / self._buffer_sr:.3f} - {e / self._buffer_sr:.3f} s ({(e - a) / self._buffer_sr:.3f} s)"
+        for panel in self.buffer_panels():
+            panel.start_btn.setEnabled(bool(self.mic_devices) and not active)
+            panel.stop_btn.setEnabled(active)
+            panel.hold_btn.setEnabled(active)
+            if panel.hold_btn.isChecked() != self._buffer_hold:
+                panel.hold_btn.setChecked(self._buffer_hold)
+            if panel.spec_chk.isChecked() != self._buffer_spectrogram:
+                panel.spec_chk.blockSignals(True)
+                panel.spec_chk.setChecked(self._buffer_spectrogram)
+                panel.spec_chk.blockSignals(False)
+            panel.listen_btn.setEnabled(has_audio)
+            panel.add_btn.setEnabled(has_audio and (self._buffer_hold or not active))
+            if panel.status.text() != text:
+                panel.status.setText(text)
+
+    def _buffer_selection_audio(self):
+        """(audio of the buffer selection - or of the whole displayed buffer -, start sample, samplerate)"""
+        audio = self._buffer_audio
+        a, b = self._buffer_sel or (0, int(audio.shape[0]))
+        return audio[a:b], a, self._buffer_sr
+
+    def toggle_buffer_preview(self):
+        if self.preview.stream is not None and self.preview.source == "buffer":
+            self.stop_preview("user")
+            return
+        self.start_buffer_preview()
+
+    def start_buffer_preview(self):
+        if self.live_buffer.active and not self._buffer_hold:
+            self.set_buffer_hold(True)            # freeze, so the playhead belongs to what is shown
+        seg, a, sr = self._buffer_selection_audio()
+        if seg.shape[0] == 0:
+            return
+        if sr != audio_sample_rate:
+            seg = torchaudio.functional.resample(torch.from_numpy(np.ascontiguousarray(seg)), sr,
+                                                 audio_sample_rate).numpy()
+        if self.preview.stream is not None:
+            self.stop_preview("switched")
+        device_id = self.preview_device_id()
+        self.preview.loop = self.preview_loop.isChecked()
+        if self.preview.play(seg, device_id, name="live input buffer", row=None, offset_s=a / sr, source="buffer"):
+            self.experiment_logger.event("data.buffer_preview_started", "user", {
+                "start_seconds": a / sr, "duration_s": round(self.preview.duration(), 3),
+                "output_device_id": device_id})
+        else:
+            self._buffer_msg = f"Could not play on the selected output device: {self.preview.error}"
+        self._update_preview_ui()
+        self._update_buffer_ui()
+
+    def add_buffer_selection(self):
+        """Save the buffer selection as a WAV file in Data/audio, add it to the list and tick it for training."""
+        seg, a, sr = self._buffer_selection_audio()
+        if seg.shape[0] < int(0.1 * sr):
+            self._buffer_msg = "The selection is too short (at least 0.1 s)."
+            self._update_buffer_ui()
+            return
+        path = self._unique_audio_path(recordings_path, datetime.now().strftime("buffer_%Y%m%d_%H%M%S.wav"))
+        try:
+            write_audio_file(path, seg, sr)
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Could not save the selection", f"{path}\n{exc}")
+            return
+        with store.lock:
+            first = len(store.names)
+        self.experiment_logger.event("data.buffer_selection_added", "user", {
+            "filename": os.path.basename(path), "start_seconds": a / sr, "duration_s": seg.shape[0] / sr,
+            "samplerate": int(sr), "zero_crossings": self._snap_enabled()})
+        added = self._import_paths([path], origin="live_buffer")
+        for row in range(first, first + added):  # 'use for training': tick the new entries
+            self.on_panel_toggled(row, True, None)
+        self._buffer_msg = (f"Added {os.path.basename(path)} ({seg.shape[0] / sr:.2f} s) to the training set "
+                            f"({added} entr{'y' if added == 1 else 'ies'}, ticked).")
+        if added:
+            self.range_info.setText(self._buffer_msg)
+        self._update_buffer_ui()
+
 
     # ---------------------------------------------------------------- Live inference tab
     def make_audio_buttons(self):
@@ -7013,6 +7926,7 @@ class LiveGUI(QtWidgets.QWidget):
         self.engine.running = False
         self.engine.stop()
         self.preview.stop()
+        self.live_buffer.stop()
         self.mic.discard()
         self.experiment_logger.metric(self.trainer.logging_metrics(), force=True)
         self.experiment_logger.stop("window_closed")
