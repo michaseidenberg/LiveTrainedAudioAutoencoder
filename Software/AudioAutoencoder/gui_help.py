@@ -30,12 +30,23 @@ HELP = {
     # ------------------------------------------------------------------ data
     "data.files": ("Audio files",
         "The list of audio files the autoencoder can learn from. Tick an audio file to include it in "
-        "training; unticked audio files are ignored by training but can still be listened to.",
+        "training; unticked audio files are ignored by training but can still be listened to. 'Listen' plays the "
+        "original audio of the selected entry directly, without the autoencoder.",
+        "'Listen' (or a double-click / Return on an entry) plays the original audio of the selected entry on the "
+        "device chosen in 'Listen: audio output device', limited to the start/end range set below; press it again to "
+        "stop. While listening, selecting another entry switches playback to it, so you can browse the list with the "
+        "arrow keys. Live inference keeps running; on the same device both are mixed. "
         "Newly added audio files are never trained on until you tick them. During training, short windows are drawn at random "
         "from the ticked entries, longer entries more often than shorter ones. Splitting a file only changes the "
         "training list: live inference always plays the whole source file. 'Remove audio files...' deletes entries "
         "from this list (not from disk); a source file is unloaded when none of its segments remain. Supported "
         "formats include WAV, AIFF (.aif, .aiff, .aifc), FLAC, OGG and MP3."),
+    "data.preview_device": ("Listen: audio output device",
+        "The audio output device for the 'Listen' button of the audio file list. 'Same as live inference' uses the "
+        "live inference output device.",
+        "Choose a separate device, for example headphones or a second output of your audio interface, to listen to "
+        "audio files and segments in private while the audience hears only live inference. Changing the device "
+        "while listening restarts the current entry on the new device."),
     "data.chunk_on_load": ("Duration of segments created from new audio files",
         "Length in seconds of the pieces that new audio files, and the Split button, are cut into for training. "
         "0 keeps new files whole, and Split then creates one single segment from start to end.",

@@ -2599,6 +2599,7 @@ class Trainer:
 # -------------------------------------------------------------------------------------------------
 
 MIC_SOURCE_LABEL = "Live microphone input"
+PREVIEW_SAME_DEVICE_LABEL = "Same as live inference"   # Listen button follows the live output device
 
 
 class MicInput:
@@ -3034,6 +3035,75 @@ class InferenceEngine:
         if self.stream is not None:
             self.stop()
             self.start()
+
+
+class AudioPreview:
+    """In-place listening: plays the original audio of a list entry, independent of the autoencoder.
+
+    Uses its own output stream, so live inference keeps running; on most systems (CoreAudio, WASAPI
+    shared mode) both streams are mixed on the same output device.
+    """
+    def __init__(self):
+        self.stream = None
+        self.audio = np.zeros(0, dtype=np.float32)
+        self.pos = 0
+        self.name = None
+        self.row = None
+        self.offset_s = 0.0          # start of the played range within the entry
+        self.error = ""
+
+    def play(self, audio, device_id, name=None, row=None, offset_s=0.0):
+        self.stop()
+        audio = np.clip(np.ascontiguousarray(audio, dtype=np.float32).reshape(-1), -1.0, 1.0)
+        if audio.size == 0:
+            return False
+        m = min(FADE_SAMPLES, audio.size // 2)
+        if m > 0:                    # short ramps: no clicks when the range starts or ends mid-waveform
+            audio = audio.copy()
+            ramp = np.linspace(0.0, 1.0, m, dtype=np.float32)
+            audio[:m] *= ramp
+            audio[-m:] *= ramp[::-1]
+        self.audio, self.pos, self.name, self.row, self.offset_s = audio, 0, name, row, float(offset_s)
+        try:
+            self.stream = sd.OutputStream(samplerate=audio_sample_rate, device=device_id, channels=1,
+                                          dtype="float32", callback=self._callback)
+            self.stream.start()
+        except Exception as e:
+            print("Audio preview error:", e)
+            self.error = str(e)[:300]
+            self.stream = None
+            return False
+        return True
+
+    def _callback(self, outdata, frames, time_info, status):
+        take = max(0, min(frames, self.audio.size - self.pos))
+        outdata[:take, 0] = self.audio[self.pos:self.pos + take]
+        outdata[take:, 0] = 0.0
+        self.pos += take
+        if self.pos >= self.audio.size:
+            raise sd.CallbackStop
+
+    @property
+    def active(self):
+        return self.stream is not None and self.stream.active
+
+    def elapsed(self):
+        return self.pos / audio_sample_rate
+
+    def duration(self):
+        return self.audio.size / audio_sample_rate
+
+    def stop(self):
+        """Stops playback; returns the seconds played (None if nothing was playing)."""
+        stream, self.stream = self.stream, None
+        if stream is None:
+            return None
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
+        return self.elapsed()
 
 # -------------------------------------------------------------------------------------------------
 # GUI
@@ -3850,6 +3920,8 @@ class AudioFilesPanel(QtWidgets.QWidget):
     selected = QtCore.pyqtSignal(int)
     add_requested = QtCore.pyqtSignal()
     remove_requested = QtCore.pyqtSignal()
+    listen_requested = QtCore.pyqtSignal()           # Listen / Stop button: toggle in-place listening
+    listen_row_requested = QtCore.pyqtSignal(int)    # double-click / Return on an entry: listen to it from the start
 
     def __init__(self):
         super().__init__()
@@ -3860,15 +3932,32 @@ class AudioFilesPanel(QtWidgets.QWidget):
         self.list.itemChanged.connect(
             lambda item: self.toggled.emit(self.list.row(item), item.checkState() == QtCore.Qt.Checked))
         self.list.currentRowChanged.connect(self.selected)
+        self.list.itemActivated.connect(lambda item: self.listen_row_requested.emit(self.list.row(item)))
+        self.listen_btn = QtWidgets.QPushButton("Listen")
+        self.listen_btn.setToolTip("Play the original audio of the selected entry (its start/end range) without "
+                                   "the autoencoder. Double-click or press Return on an entry to listen to it.")
+        self.listen_btn.clicked.connect(lambda *_: self.listen_requested.emit())
         self.add_btn = QtWidgets.QPushButton("Add audio files...")
         self.add_btn.clicked.connect(lambda *_: self.add_requested.emit())
         self.remove_btn = QtWidgets.QPushButton("Remove audio files...")
         self.remove_btn.clicked.connect(lambda *_: self.remove_requested.emit())
         lay.addWidget(self.list)
         buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(self.listen_btn)
         buttons.addWidget(self.add_btn)
         buttons.addWidget(self.remove_btn)
         lay.addLayout(buttons)
+
+    def set_listening(self, text, playing_row=None):
+        """Button label, and the entry that is being listened to shown in bold."""
+        if self.listen_btn.text() != text:
+            self.listen_btn.setText(text)
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            font = item.font()
+            if font.bold() != (i == playing_row):
+                font.setBold(i == playing_row)
+                item.setFont(font)
 
     def set_entries(self, entries, current_row=None):
         self.list.blockSignals(True)
@@ -4037,6 +4126,7 @@ class LiveGUI(QtWidgets.QWidget):
         self._replay_training_paused = False
         self._replay_warnings = []
         self.mic = MicRecorder()
+        self.preview = AudioPreview()                  # in-place listening in the audio file list
         self.engine.mic_enabled = bool(list_input_devices())     # offer the microphone as inference source
         self.engine.mic_device_fn = self.selected_mic_device_id
         self._latency_dirty = set()
@@ -5497,6 +5587,8 @@ class LiveGUI(QtWidgets.QWidget):
         p.selected.connect(lambda row, src=p: self.on_panel_selected(row, src))
         p.add_requested.connect(self.add_files)
         p.remove_requested.connect(self.remove_audio_files)
+        p.listen_requested.connect(self.toggle_preview)
+        p.listen_row_requested.connect(self.start_preview)
         return p
 
     def audio_panels(self):
@@ -5523,6 +5615,17 @@ class LiveGUI(QtWidgets.QWidget):
         self.file_list = self.file_panel.list
 
         form = QtWidgets.QFormLayout()
+        self.preview_dev_map, preview_names = [None], [PREVIEW_SAME_DEVICE_LABEL]
+        for i, d in enumerate(sd.query_devices()):
+            if d['max_output_channels'] > 0:
+                self.preview_dev_map.append(i)
+                preview_names.append(f"{i}: {d['name']}")
+        self.preview_dev_combo = self.add_element(
+            form, "data", "data.preview_device", "Listen: audio output device",
+            combo_factory(preview_names, PREVIEW_SAME_DEVICE_LABEL),
+            on_change=lambda *_: self.on_preview_device_changed())
+        self.preview_dev_combo.setToolTip("Output for the 'Listen' button, e.g. headphones for cueing during a "
+                                          "performance. 'Same as live inference' follows the live output device.")
         self.chunk_on_load = self.add_element(
             form, "data", "data.chunk_on_load", "Duration of segments created from new audio files",
             lambda: dspin(default_audio_chunk_seconds, 0, 100000, 1.0, 2, visible_max=60.0),
@@ -5841,11 +5944,95 @@ class LiveGUI(QtWidgets.QWidget):
             if p is not src:
                 p.set_checked(row, on)
 
+    # ---------------------------------------------------------------- In-place listening (audio file list)
+    def toggle_preview(self):
+        if self.preview.stream is not None:
+            self.stop_preview("user")
+        else:
+            self.start_preview(self.file_list.currentRow())
+
+    def preview_device_id(self):
+        """Sounddevice index for in-place listening: its own device, or the live inference output."""
+        i = self.preview_dev_combo.currentIndex()
+        dev = self.preview_dev_map[i] if 0 <= i < len(self.preview_dev_map) else None
+        return self.engine.device_id if dev is None else dev
+
+    def on_preview_device_changed(self):
+        if self.preview.stream is not None:                 # restart the current entry on the new device
+            row = self._preview_row()
+            self.stop_preview("device_changed")
+            if row is not None:
+                self.start_preview(row)
+
+    def start_preview(self, row):
+        """Play the original audio of a list entry; for the selected entry only its start/end range."""
+        with store.lock:
+            if row is None or not 0 <= row < len(store.waves):
+                return
+            wave, name = store.waves[row], store.names[row]
+        audio = wave.detach().float().cpu().numpy() if torch.is_tensor(wave) else np.asarray(wave, dtype=np.float32)
+        start_s = 0.0
+        if row == self.file_list.currentRow():
+            start_s, end_s = float(self.range_start.value()), float(self.range_end.value())
+            a, b = int(round(start_s * audio_sample_rate)), int(round(end_s * audio_sample_rate))
+            if b >= audio.size - audio_sample_rate // 100:   # the spin boxes round to 0.01 s: keep the real end
+                b = audio.size
+            if b > a:
+                audio = audio[max(0, a):min(audio.size, b)]
+            else:
+                start_s = 0.0
+        if self.preview.stream is not None:
+            self.stop_preview("switched")
+        device_id = self.preview_device_id()
+        if self.preview.play(audio, device_id, name=name, row=row, offset_s=start_s):
+            self.experiment_logger.event("data.entry_preview_started", "user", {
+                "entry": self._log_entry_description(row), "start_seconds": start_s,
+                "duration_s": round(self.preview.duration(), 3), "output_device_id": device_id})
+        else:
+            self.range_info.setText(f"Could not play on the selected output device: {self.preview.error}")
+        self._update_preview_ui()
+
+    def stop_preview(self, reason="user"):
+        name, row = self.preview.name, self.preview.row
+        played = self.preview.stop()
+        if played is not None:
+            self.experiment_logger.event("data.entry_preview_stopped", "user" if reason == "user" else "audio", {
+                "entry_name": name, "row": row, "played_s": round(played, 3), "reason": reason})
+        self._update_preview_ui()
+
+    def _preview_row(self):
+        """Current list row of the entry being listened to (rows move when entries are split or removed)."""
+        p = self.preview
+        with store.lock:
+            if p.row is not None and p.row < len(store.names) and store.names[p.row] == p.name:
+                return p.row
+            return store.names.index(p.name) if p.name in store.names else None
+
+    def _update_preview_ui(self):
+        p = self.preview
+        if p.stream is not None and not p.active:          # reached the end of the entry
+            self.stop_preview("finished")
+            return
+        row = None
+        if p.stream is not None:
+            row = self._preview_row()
+            if row is None:                                 # the entry was removed from the list
+                self.stop_preview("entry_removed")
+                return
+            p.row = row
+            text = f"Stop  {p.offset_s + p.elapsed():.1f} / {p.offset_s + p.duration():.1f} s"
+        else:
+            text = "Listen"
+        for panel in self.audio_panels():
+            panel.set_listening(text, row)
+
     def on_panel_selected(self, row, src):
         for p in self.audio_panels():
             if p is not src:
                 p.set_current(row)
         self.on_file_selected(row)
+        if self.preview.stream is not None and 0 <= row != self.preview.row:
+            self.start_preview(row)                         # browsing while listening: follow the selection
         if (row >= 0 and not self._loading and not self._suppress_file_selection_log
                 and row != self._selected_file_shadow):
             self.experiment_logger.event("ui.training_entry_selected", "user", {
@@ -6117,6 +6304,8 @@ class LiveGUI(QtWidgets.QWidget):
         i = self.dev_combo.currentIndex()
         if 0 <= i < len(self.dev_map):
             self.engine.set_device(self.dev_map[i])
+            if self.preview_dev_combo.currentIndex() == 0:   # 'Listen' follows the live output device
+                self.on_preview_device_changed()
 
     def on_inf_file(self, combo_idx):
         """combo_idx is the pulldown row; with a microphone present, row 0 is the microphone and files start at row 1."""
@@ -6701,7 +6890,7 @@ class LiveGUI(QtWidgets.QWidget):
                             if isinstance(e.primary, QtWidgets.QComboBox):
                                 requested = str(d["value"])
                                 if e.primary.findText(requested) < 0:
-                                    if uid == "inference.device":
+                                    if uid in ("inference.device", "data.preview_device"):
                                         skipped_devices.append(requested)
                                     else:
                                         skipped.append(uid)
@@ -6770,6 +6959,7 @@ class LiveGUI(QtWidgets.QWidget):
     # ---------------------------------------------------------------- periodic update
     def update_stats(self):
         self._update_mic_ui()
+        self._update_preview_ui()
         self._update_export_ui()
         self._sync_aux_panels()
         if self._last_gui_config_revision != self.trainer.gui_config_revision:
@@ -6822,6 +7012,7 @@ class LiveGUI(QtWidgets.QWidget):
         self.trainer.running = False
         self.engine.running = False
         self.engine.stop()
+        self.preview.stop()
         self.mic.discard()
         self.experiment_logger.metric(self.trainer.logging_metrics(), force=True)
         self.experiment_logger.stop("window_closed")
